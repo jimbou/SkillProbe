@@ -1,0 +1,32 @@
+# Secrets / local config
+auth.json
+models.json
+settings.json
+*.key
+*.pem
+.env
+.env.*
+
+# Pi local runtime data
+sessions/
+.pi-traces/
+
+# Generated trace artifacts
+*.enriched.jsonl
+*.steps.json
+*.trace_tree.json
+pi.stdout.txt
+manifest.json
+
+# Local binaries
+bin/rg
+bin/fd
+
+# Python
+__pycache__/
+*.pyc
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/

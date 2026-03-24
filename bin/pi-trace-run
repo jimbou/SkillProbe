@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PI_BIN="${PI_BIN:-pi}"
+EXT_PATH="${EXT_PATH:-$HOME/.pi/agent/extensions/env-snapshot.ts}"
+EXTRACT_SCRIPT="${EXTRACT_SCRIPT:-$HOME/.pi/agent/bin/extract_steps.py}"
+ENRICH_SCRIPT="${ENRICH_SCRIPT:-$HOME/.pi/agent/bin/enrich_session.py}"
+TRACE_BASE_DIR="${TRACE_BASE_DIR:-$HOME/.pi/agent/.pi-traces/runs}"
+DEFAULT_MODEL="${DEFAULT_MODEL:-closeai/glm-5}"
+
+MODE="interactive"
+MODEL="$DEFAULT_MODEL"
+RUN_NAME=""
+PROMPT=""
+SESSION_FILE=""
+KEEP_TEMP=0
+NO_SKILLS=0
+SKILL_CMD=""
+declare -a SKILL_PATHS=()
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing command: $1" >&2
+    exit 1
+  }
+}
+
+abs_path() {
+  python3 - <<'PY' "$1"
+import os, sys
+print(os.path.abspath(os.path.expanduser(sys.argv[1])))
+PY
+}
+
+json_escape() {
+  python3 - <<'PY' "$1"
+import json, sys
+print(json.dumps(sys.argv[1]))
+PY
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  pi-trace-run [options] [--] [prompt]
+
+Modes:
+  --interactive      Start Pi normally; you exit manually
+  --print            Run Pi once with -p and exit automatically
+
+Skill support:
+  --skill PATH       Add a skill file or skill directory (repeatable)
+  --no-skills        Disable normal skill discovery; only explicit --skill paths remain
+  --skill-cmd TEXT   Use /skill:name ... as the initial prompt
+
+Options:
+  --model MODEL
+  --ext PATH
+  --enrich PATH
+  --extract PATH
+  --trace-dir PATH
+  --name NAME
+  --session PATH
+  --keep-temp
+  -h, --help
+
+Examples:
+  pi-trace-run --interactive --model closeai/glm-5
+  pi-trace-run --skill ~/.pi/agent/skills --interactive
+  pi-trace-run --print --skill ~/.pi/agent/skills/pi-repo --skill-cmd "pi-repo find where /tree is implemented"
+  pi-trace-run --print --no-skills --skill ~/.pi/agent/skills/my-skill --skill-cmd "my-skill inspect this repo"
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --interactive)
+      MODE="interactive"
+      shift
+      ;;
+    --print)
+      MODE="print"
+      shift
+      ;;
+    --model)
+      MODEL="$2"
+      shift 2
+      ;;
+    --ext)
+      EXT_PATH="$2"
+      shift 2
+      ;;
+    --enrich)
+      ENRICH_SCRIPT="$2"
+      shift 2
+      ;;
+    --extract)
+      EXTRACT_SCRIPT="$2"
+      shift 2
+      ;;
+    --trace-dir)
+      TRACE_BASE_DIR="$2"
+      shift 2
+      ;;
+    --name)
+      RUN_NAME="$2"
+      shift 2
+      ;;
+    --session)
+      SESSION_FILE="$2"
+      shift 2
+      ;;
+    --keep-temp)
+      KEEP_TEMP=1
+      shift
+      ;;
+    --skill)
+      SKILL_PATHS+=("$2")
+      shift 2
+      ;;
+    --no-skills)
+      NO_SKILLS=1
+      shift
+      ;;
+    --skill-cmd)
+      SKILL_CMD="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      PROMPT="$*"
+      break
+      ;;
+    *)
+      PROMPT="$*"
+      break
+      ;;
+  esac
+done
+
+need_cmd "$PI_BIN"
+need_cmd python3
+need_cmd find
+need_cmd comm
+need_cmd sort
+
+EXT_PATH="$(abs_path "$EXT_PATH")"
+ENRICH_SCRIPT="$(abs_path "$ENRICH_SCRIPT")"
+EXTRACT_SCRIPT="$(abs_path "$EXTRACT_SCRIPT")"
+TRACE_BASE_DIR="$(abs_path "$TRACE_BASE_DIR")"
+
+[[ -f "$EXT_PATH" ]] || { echo "Extension not found: $EXT_PATH" >&2; exit 1; }
+[[ -f "$ENRICH_SCRIPT" ]] || { echo "Enrich script not found: $ENRICH_SCRIPT" >&2; exit 1; }
+[[ -f "$EXTRACT_SCRIPT" ]] || { echo "Extract script not found: $EXTRACT_SCRIPT" >&2; exit 1; }
+
+for i in "${!SKILL_PATHS[@]}"; do
+  SKILL_PATHS[$i]="$(abs_path "${SKILL_PATHS[$i]}")"
+  [[ -e "${SKILL_PATHS[$i]}" ]] || { echo "Skill path not found: ${SKILL_PATHS[$i]}" >&2; exit 1; }
+done
+
+START_CWD="$(pwd -P)"
+RUN_TS="$(date -u +"%Y-%m-%dT%H-%M-%S-%3NZ")"
+RUN_ID="$(python3 - <<'PY'
+import uuid
+print(uuid.uuid4())
+PY
+)"
+
+SAFE_NAME=""
+if [[ -n "$RUN_NAME" ]]; then
+  SAFE_NAME="$(printf '%s' "$RUN_NAME" | tr ' /:' '___' | tr -cd '[:alnum:]_.-')_"
+fi
+
+RUN_DIR="$TRACE_BASE_DIR/${RUN_TS}_${SAFE_NAME}${RUN_ID}"
+mkdir -p "$RUN_DIR"
+
+BEFORE_LIST="$(mktemp)"
+AFTER_LIST="$(mktemp)"
+
+cleanup() {
+  if [[ "$KEEP_TEMP" -eq 0 ]]; then
+    rm -f "$BEFORE_LIST" "$AFTER_LIST"
+  fi
+}
+trap cleanup EXIT
+
+SESSION_ROOT="$HOME/.pi/agent/sessions"
+find "$SESSION_ROOT" -type f -name '*.jsonl' | sort > "$BEFORE_LIST"
+
+INITIAL_PROMPT="$PROMPT"
+if [[ -n "$SKILL_CMD" ]]; then
+  if [[ -n "$INITIAL_PROMPT" ]]; then
+    INITIAL_PROMPT="/skill:${SKILL_CMD}"$'\n'"${INITIAL_PROMPT}"
+  else
+    INITIAL_PROMPT="/skill:${SKILL_CMD}"
+  fi
+fi
+
+SKILLS_JSON="$(python3 - <<'PY' "${SKILL_PATHS[@]}"
+import json, sys
+print(json.dumps(sys.argv[1:]))
+PY
+)"
+
+cat > "$RUN_DIR/manifest.json" <<EOF
+{
+  "runId": $(json_escape "$RUN_ID"),
+  "startedAt": $(json_escape "$RUN_TS"),
+  "cwd": $(json_escape "$START_CWD"),
+  "mode": $(json_escape "$MODE"),
+  "model": $(json_escape "$MODEL"),
+  "prompt": $(json_escape "$INITIAL_PROMPT"),
+  "noSkills": $([[ "$NO_SKILLS" -eq 1 ]] && echo "true" || echo "false"),
+  "skillPaths": ${SKILLS_JSON}
+}
+EOF
+
+echo "Run directory: $RUN_DIR"
+echo "Mode: $MODE"
+echo "Working directory: $START_CWD"
+echo "Model: $MODEL"
+if [[ "$NO_SKILLS" -eq 1 ]]; then
+  echo "Skill discovery: disabled"
+fi
+if [[ ${#SKILL_PATHS[@]} -gt 0 ]]; then
+  echo "Extra skill paths:"
+  printf '  - %s\n' "${SKILL_PATHS[@]}"
+fi
+if [[ -n "$SKILL_CMD" ]]; then
+  echo "Initial skill command: /skill:${SKILL_CMD}"
+fi
+
+PI_CMD=("$PI_BIN" "-e" "$EXT_PATH" "--model" "$MODEL")
+
+if [[ "$NO_SKILLS" -eq 1 ]]; then
+  PI_CMD+=("--no-skills")
+fi
+
+for skill_path in "${SKILL_PATHS[@]}"; do
+  PI_CMD+=("--skill" "$skill_path")
+done
+
+if [[ "$MODE" == "print" ]]; then
+  PI_CMD+=("-p")
+  [[ -n "$INITIAL_PROMPT" ]] || { echo "Print mode requires a prompt or --skill-cmd." >&2; exit 1; }
+  PI_CMD+=("$INITIAL_PROMPT")
+else
+  if [[ -n "$INITIAL_PROMPT" ]]; then
+    PI_CMD+=("$INITIAL_PROMPT")
+  fi
+fi
+
+(
+  cd "$START_CWD"
+  "${PI_CMD[@]}"
+) | tee "$RUN_DIR/pi.stdout.txt"
+
+find "$SESSION_ROOT" -type f -name '*.jsonl' | sort > "$AFTER_LIST"
+
+if [[ -z "$SESSION_FILE" ]]; then
+  SESSION_FILE="$(comm -13 "$BEFORE_LIST" "$AFTER_LIST" | tail -n 1 || true)"
+fi
+
+if [[ -z "$SESSION_FILE" ]]; then
+  SESSION_FILE="$(find "$SESSION_ROOT" -type f -name '*.jsonl' -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)"
+fi
+
+[[ -n "$SESSION_FILE" ]] || { echo "Could not determine session file" >&2; exit 1; }
+[[ -f "$SESSION_FILE" ]] || { echo "Session file not found: $SESSION_FILE" >&2; exit 1; }
+
+echo "Session file: $SESSION_FILE"
+
+cp "$SESSION_FILE" "$RUN_DIR/raw.jsonl"
+
+python3 "$ENRICH_SCRIPT" "$RUN_DIR/raw.jsonl"
+python3 "$EXTRACT_SCRIPT" "$RUN_DIR/raw.enriched.jsonl"
+
+cat > "$RUN_DIR/manifest.json" <<EOF
+{
+  "runId": $(json_escape "$RUN_ID"),
+  "startedAt": $(json_escape "$RUN_TS"),
+  "cwd": $(json_escape "$START_CWD"),
+  "mode": $(json_escape "$MODE"),
+  "model": $(json_escape "$MODEL"),
+  "prompt": $(json_escape "$INITIAL_PROMPT"),
+  "noSkills": $([[ "$NO_SKILLS" -eq 1 ]] && echo "true" || echo "false"),
+  "skillPaths": ${SKILLS_JSON},
+  "sessionFile": $(json_escape "$SESSION_FILE"),
+  "rawSessionCopy": $(json_escape "$RUN_DIR/raw.jsonl"),
+  "enrichedSession": $(json_escape "$RUN_DIR/raw.enriched.jsonl"),
+  "stepsFile": $(json_escape "$RUN_DIR/raw.enriched.steps.json"),
+  "stdoutFile": $(json_escape "$RUN_DIR/pi.stdout.txt")
+}
+EOF
+
+echo
+echo "Done."
+echo "Artifacts:"
+echo "  Raw session:      $RUN_DIR/raw.jsonl"
+echo "  Enriched session: $RUN_DIR/raw.enriched.jsonl"
+echo "  Steps JSON:       $RUN_DIR/raw.enriched.steps.json"
+echo "  Stdout log:       $RUN_DIR/pi.stdout.txt"
+echo "  Manifest:         $RUN_DIR/manifest.json"
