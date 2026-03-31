@@ -226,30 +226,50 @@ Abstracted tool call:
 
 #### Reason (φ)
 
-Derived from reasoning + observation:
+Derived from reasoning + observation via LLM-based distillation:
 
 ```python
-distill_reason(...)
+distill_reason(thought_before, observation_text, action, observation, user_text)
 ```
 
-Examples:
+By default, this calls `closeai/deepseek-chat` to read the full reasoning trace and produce a structured reason label. The LLM returns:
 
-* `path_missing`
-* `recover_by_name_search`
-* `inspect_repository`
+```json
+{"reason_label": "explore_repo_structure", "explanation": "The agent needed to understand..."}
+```
 
-#### Guard features
+Examples of LLM-generated labels:
 
-Structured predicate inputs:
+* `initial_repo_structure_exploration`
+* `handle_nonexistent_directory_alternative_search`
+* `understand_project_purpose_and_scope`
+* `run_tests_to_verify_fix`
 
-```python
+A heuristic fallback (`distill_reason_heuristic`) is used when:
+* `--no-llm` flag is passed
+* the LLM call fails (timeout, rate limit, etc.)
+
+Results are cached by `hash(thought_before, action_name)` to avoid redundant calls for identical reasoning traces.
+
+#### Guard features (φ)
+
+Extracted via LLM by default. The guard captures what characteristics of the prompt and environment caused this transition:
+
+```json
 {
-  "observation_is_error": true,
-  "obs_contains_not_found": true,
-  "files_modified": 0,
-  ...
+  "prompt_references_path": true,
+  "path_exists": false,
+  "similar_path_available": true,
+  "_prompt_characteristics": ["user_provides_absolute_path", "prompt_contains_typo_in_path"],
+  "_environment_characteristics": ["target_directory_does_not_exist", "similarly_named_directory_exists"],
+  "_combined_explanation": "The prompt references a nonexistent path with a typo..."
 }
 ```
+
+Top-level keys (without `_` prefix) are test features used for similarity comparison.
+Keys with `_` prefix store rich metadata for downstream use (test generation, hypothesis).
+
+With `--no-llm`, a simpler heuristic produces boolean features like `observation_is_error`, `obs_contains_not_found`.
 
 ---
 
@@ -270,7 +290,7 @@ Similarity:
 guard_similarity(g1, g2)
 ```
 
-(Currently simple equality ratio — placeholder)
+(Currently equality ratio on test feature keys, skipping `_`-prefixed metadata keys. Semantic similarity is a planned future improvement.)
 
 ---
 
@@ -303,8 +323,21 @@ steps.json     = derived view
 
 ## Running the Script
 
+### With LLM-based reason distillation (default)
+
+Requires `CLOSE_API_KEY` environment variable to be set.
+
 ```bash
-python build_trace_tree.py \
+.venv/bin/python build_trace_tree.py \
+  /path/to/raw.enriched.jsonl \
+  --out trace_tree.json
+```
+
+### Without LLM (heuristic fallback)
+
+```bash
+.venv/bin/python build_trace_tree.py \
+  --no-llm \
   /path/to/raw.enriched.jsonl \
   --out trace_tree.json
 ```
@@ -331,12 +364,13 @@ Prevents explosion of:
 
 ---
 
-### 2. Guard = structured features
+### 2. Guard = LLM-extracted test characteristics
 
-Instead of raw text:
+Guards decompose into prompt and environment characteristics:
 
-* enables clustering
-* supports concolic solving later
+* `_prompt_characteristics` — what about the user input drives this transition
+* `_environment_characteristics` — what about the repo/filesystem state drives it (can be empty = unconstrained)
+* `test_features` — flat comparable dict for similarity and merging
 
 ---
 
@@ -365,32 +399,27 @@ Planned:
 
 ---
 
+## Dependencies
+
+* `openai` Python package (installed in `.venv/`)
+* `CLOSE_API_KEY` environment variable (for LLM calls via closeai)
+* Sibling modules: `llm_client.py`, `prompts.py` (in `bin/`)
+
+---
+
 ## Limitations (Current)
 
-1. **Reason extraction is heuristic**
+1. **Guard similarity is shallow**
 
-   * based on keyword matching
-   * should be replaced with LLM-based distillation
+   * equality ratio on test feature keys
+   * no semantic similarity (embedding or LLM-as-judge) yet
 
-2. **Guard features are shallow**
-
-   * no semantic understanding of environment yet
-
-3. **No cross-run merging yet**
+2. **No cross-run merging yet**
 
    * tree is built per execution set
    * incremental update not implemented
 
-4. **No branch hypothesis generation yet**
-
----
-
-## Next Steps (Recommended)
-
-### 1. Improve guard extraction
-
-* map reasoning → structured predicates
-* use LLM or rule templates
+3. **No branch hypothesis generation yet**
 
 ---
 

@@ -1,0 +1,175 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amssymb}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage[T1]{fontenc}
+\usepackage{stmaryrd}
+\usepackage{amsmath}
+\usepackage{xcolor} % optional
+\usepackage{tcolorbox}
+\tcbset{
+  colframe=red!60!black,
+  colback=red!5,
+  boxrule=0.5pt,
+  arc=2pt,
+  left=4pt,
+  right=4pt,
+  top=4pt,
+  bottom=4pt
+}
+\newcommand{\nl}[1]{\text{\textsf{#1}}}
+\title{SkillProbe: Structural Testing of Coding Agent Skills\\
+through Natural-Language Concolic Workflow Exploration}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{Motivation}
+
+Coding-agent skills are increasingly used as reusable modules for tasks such as debugging, rebasing, code repair, and repository maintenance. Yet they remain difficult to test systematically. Their behavior depends jointly on the prompt, the repository or runtime environment, intermediate tool outputs, and earlier execution steps, making diverse scenario construction costly and largely manual. As a result, skills are often trusted after only a small number of observed runs, with little ability to verify, even partially, that they will behave as intended across realistic variations of the task.
+
+Current evaluation typically focuses on final success or failure. This is insufficient for two reasons. First, many important failure and recovery behaviors arise only under specific prompt or environment conditions, so they are unlikely to be discovered without targeted test generation. Second, a skill may eventually return a plausible final artifact while still passing through unsafe, brittle, or semantically incorrect intermediate states. What matters is not only whether the skill succeeds, but how it behaves structurally along the way.
+
+We propose \textbf{SkillProbe}, a framework for systematically testing coding-agent skills by reconstructing executions as abstract workflow graphs and actively expanding them through \emph{natural-language concolic exploration}. SkillProbe lifts concrete runs, via \emph{abstract interpretation}, into a \emph{guarded abstract transition system} whose states summarize both \emph{agent progress} and \emph{environment state}, and whose transitions are labelled by prompt/environment guard conditions. Analogous to HoarePrompt's use of natural-language counterparts to classical Hoare-style semantics, we introduce a controlled natural-language guarded transition semantics, in which natural-language state and guard descriptions mirror the underlying symbolic guarded post-state operator. This yields a workflow model that is both formally grounded and directly usable for test synthesis.
+
+The goal is to move from ad hoc usage to structured verification-oriented testing: to generate diverse valid scenarios, expose hidden bad states, and check whether a skill behaves robustly and reasonably, not just whether it occasionally reaches the correct final outcome..
+\section{Method}
+
+\subsection{State Representation}
+
+A state is an abstracted prefix of tool calls:
+\[
+S = \langle \alpha_1, \alpha_2, \dots, \alpha_k \rangle
+\]
+where each $\alpha_i = (\text{tool\_type}, \text{arg\_schema})$.
+
+Concrete arguments (e.g., file names, paths) are replaced with placeholders while preserving positional consistency. Thus, traces are equivalent only if they exhibit the same structural usage of entities across steps.
+
+\subsection{Transitions}
+
+A transition encodes the \emph{reason} for moving between states:
+\[
+T = (S, \phi, o, S')
+\]
+where:
+\begin{itemize}
+    \item $S$ is the source state,
+    \item $S'$ is the next state (implicitly defining the next tool call),
+    \item $\phi$ is a guard explaining the decision,
+    \item $o$ is the observed outcome (e.g., PASS, FAIL, ERROR) and  / or environmental snapshots.
+\end{itemize}
+
+Transitions are derived by abstracting the reasoning trace of the agent into structured conditions grounded in observations.
+
+\subsection{Guards}
+
+A guard is a predicate:
+\[
+\phi : (x, E, Obs) \rightarrow \{0,1\}
+\]
+where $x$ is the input, $E$ the environment state, and $Obs$ the observed outputs.
+
+Guards are extracted by mapping reasoning traces to concrete test characteristics (e.g., ``file not found'' $\rightarrow$ environment lacks file).
+
+\subsection{Guard Equivalence}
+
+Two guards $\phi_1, \phi_2$ are equivalent if they induce the same branching behavior:
+\[
+\phi_1 \sim \phi_2 \iff \phi_1(x,E) \approx \phi_2(x,E)
+\]
+
+In practice, guards are represented as structured features and merged when their similarity exceeds a threshold:
+\[
+sim(\phi_1, \phi_2) \geq \epsilon
+\]
+
+\begin{tcolorbox}
+\textbf{Question 1:} How do we measure this similarity?
+\end{tcolorbox}
+\subsection{Branch Hypothesis}
+
+Given an observed transition $(S, \phi_1, o, S')$, we generate alternative guards $\phi_2 \neq \phi_1$ via:
+\begin{itemize}
+    \item inversion ($\neg \phi_1$),
+    \item mutation of environmental or causal assumptions,
+    \item reuse of guards from other branches.
+\end{itemize}
+
+
+\begin{tcolorbox}
+\textbf{Insight  1:} These hypotheses must remain consistent with prior guards.
+\end{tcolorbox}
+\subsection{Concolic Generation}
+
+We synthesize new tests by solving:
+\[
+\phi_2(x, E) = 1 \quad \land \quad \phi_1(x, E) = 0
+\]
+
+Each test is a pair $(x, E_0)$, where $E_0$ is realized via Docker initialization scripts and x corresponds to the prompt.
+
+\subsection{Execution Model}
+
+Execution produces:
+\begin{itemize}
+    \item trace of states and transitions,
+    \item environment snapshots,
+    \item final artifact.
+\end{itemize}
+
+All runs are reproducible via Docker.
+
+\section{Evaluation}
+
+\subsection{Correctness Signals}
+
+We define correctness via layered checks:
+
+\begin{itemize}
+    \item \textbf{Precondition validity:} inputs satisfy skill assumptions.
+    \item \textbf{Execution validity:} environment runs successfully and produces an artifact.
+    \item \textbf{Artifact checks:} compilation, linting, or task-specific tests.
+    \item \textbf{Contract adherence:} no violations inferred from documentation.
+\end{itemize}
+
+\begin{tcolorbox}
+\textbf{Insight 2:} Based on the documentation produce test cases for the final artifact or contacts about properties of the final artifact.
+This produces a new dataset as well
+\end{tcolorbox}
+\subsection{Metrics}
+
+\begin{itemize}
+    \item \textbf{Strong failure rate:} proportion of invalid artifacts.
+    \item \textbf{Failures per 1M tokens:} efficiency of discovery.
+    \item \textbf{Workflow coverage:} number of distinct tool-call prefixes.
+    \item \textbf{Guard coverage:} number of distinct guards explored.
+    \item \textbf{Unique failures:} clustered by trace and artifact similarity.
+\end{itemize}
+
+\subsection{Baselines}
+
+\begin{enumerate}
+   
+    \item Random prompt mutation (LLM-based)
+    \item Random environment mutation (LLM-based)
+    \item Combined prompt + environment mutation (LLM-based)
+    \item Black-box LLM test generation (diversity-driven) , with history of other tests
+    \item Tool-sequence greybox exploration (prefix-based)
+\end{enumerate}
+
+\subsection{Ablations}
+
+\begin{itemize}
+    \item No prompt mutation (see 3.3 bullet 2)
+    \item No environment mutation (see 3.3 bullet 1)
+    \item No reasoning (trace-only) (similar to 3.3 bullet 4)
+    \item No branch hypothesis
+    \item Random guard selection
+    \item Different models / orchestrators
+\end{itemize}
+\end{document}

@@ -53,20 +53,20 @@ prompt: what is the repo /home/jim/cottonttail
 
 [STATE 0] state_abc123
   └─ action: bash(...)
-     reason: path_missing
+     reason: initial_repo_structure_exploration
      guard : observation_is_error, obs_contains_not_found
      thought: The user wants to know about the repository...
      observation: ERROR → No such file or directory
 
 [STATE 1] state_def456
   └─ action: bash(...)
-     reason: recover_by_name_search
+     reason: handle_nonexistent_directory_alternative_search
      guard : thought_mentions_spelling_repair
      observation: cottontail
 
 [STATE 2] state_ghi789
   └─ action: bash(...)
-     reason: inspect_repository
+     reason: explore_correct_repo_directory_structure
      guard : ∅
      observation: total 3284420 ...
 

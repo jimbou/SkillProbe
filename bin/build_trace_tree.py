@@ -180,6 +180,71 @@ class TraceTree:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
 
+    @staticmethod
+    def load(path: str | Path) -> "TraceTree":
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        tree = TraceTree()
+
+        for sid, s in data.get("states", {}).items():
+            tree.states[sid] = State(
+                id=s["id"],
+                prefix=s["prefix"],
+                executions=s.get("executions", []),
+            )
+
+        for tid, t in data.get("transitions", {}).items():
+            instances = []
+            for inst in t.get("instances", []):
+                instances.append(TransitionInstance(
+                    execution_id=inst["execution_id"],
+                    tool_call_id=inst["tool_call_id"],
+                    assistant_before_id=inst["assistant_before_id"],
+                    tool_result_id=inst["tool_result_id"],
+                    state_diff_id=inst.get("state_diff_id"),
+                    assistant_after_id=inst.get("assistant_after_id"),
+                    thought_before=inst.get("thought_before"),
+                    reason_label=inst.get("reason_label", ""),
+                    guard_features=inst.get("guard_features", {}),
+                    observation=inst.get("observation", {}),
+                    effects=inst.get("effects", {}),
+                    thought_after=inst.get("thought_after"),
+                    final_text=inst.get("final_text"),
+                    assistant_before_message_raw=inst.get("assistant_before_message_raw"),
+                    assistant_after_message_raw=inst.get("assistant_after_message_raw"),
+                    tool_result_message_raw=inst.get("tool_result_message_raw"),
+                    state_diff_raw=inst.get("state_diff_raw"),
+                    thinking_before_blocks=inst.get("thinking_before_blocks", []),
+                    thinking_after_blocks=inst.get("thinking_after_blocks", []),
+                    text_before_blocks=inst.get("text_before_blocks", []),
+                    text_after_blocks=inst.get("text_after_blocks", []),
+                    full_response_after=inst.get("full_response_after"),
+                ))
+            tree.transitions[tid] = Transition(
+                id=t["id"],
+                source_state=t["source_state"],
+                target_state=t["target_state"],
+                action_schema=t["action_schema"],
+                representative_reason=t.get("representative_reason", ""),
+                representative_guard=t.get("representative_guard", {}),
+                instances=instances,
+            )
+
+        for eid, e in data.get("executions", {}).items():
+            tree.executions[eid] = ExecutionRecord(
+                id=e["id"],
+                provider=e.get("provider"),
+                model=e.get("model"),
+                thinking_level=e.get("thinking_level"),
+                cwd=e.get("cwd"),
+                prompt=e.get("prompt"),
+                visited_states=e.get("visited_states", []),
+                traversed_transitions=e.get("traversed_transitions", []),
+            )
+
+        return tree
+
 
 # ============================================================
 # Extraction helpers
@@ -283,7 +348,8 @@ def find_user_ancestor(graph: EventGraph, assistant_before: Dict[str, Any]) -> O
 # Reason / guard placeholders
 # ============================================================
 
-def distill_reason(thought_before: Optional[str], observation_text: Optional[str]) -> str:
+def distill_reason_heuristic(thought_before: Optional[str], observation_text: Optional[str]) -> str:
+    """Fallback heuristic-based reason distillation."""
     tb = normalize_ws(thought_before).lower()
     obs = normalize_ws(observation_text).lower()
 
@@ -300,12 +366,69 @@ def distill_reason(thought_before: Optional[str], observation_text: Optional[str
     return tb[:120] if tb else "unknown_reason"
 
 
-def guard_features_for_step(
+# Cache for LLM reason distillation to avoid redundant calls
+_reason_cache: Dict[str, str] = {}
+
+
+def distill_reason_llm(
+    thought_before: Optional[str],
+    action: Dict[str, Any],
+    observation: Dict[str, Any],
+    user_text: Optional[str],
+) -> str:
+    """LLM-based reason distillation via closeai/deepseek-chat."""
+    from prompts import reason_distillation_prompt
+    from llm_client import chat_completion_json
+
+    cache_key = stable_hash({
+        "thought": thought_before or "",
+        "action_name": action.get("name", ""),
+    })
+
+    if cache_key in _reason_cache:
+        return _reason_cache[cache_key]
+
+    messages = reason_distillation_prompt(thought_before, action, observation, user_text)
+    try:
+        result = chat_completion_json(messages)
+        label = result.get("reason_label", "unknown_reason")
+        explanation = result.get("explanation", "")
+        if explanation:
+            print(f"  [reason] {label}: {explanation[:100]}")
+        _reason_cache[cache_key] = label
+        return label
+    except Exception as e:
+        print(f"  [reason] LLM call failed, falling back to heuristic: {e}")
+        obs_text = observation.get("rawText")
+        label = distill_reason_heuristic(thought_before, obs_text)
+        _reason_cache[cache_key] = label
+        return label
+
+
+# Module-level flag, set from CLI
+_use_llm = True
+
+
+def distill_reason(
+    thought_before: Optional[str],
+    observation_text: Optional[str],
+    action: Optional[Dict[str, Any]] = None,
+    observation: Optional[Dict[str, Any]] = None,
+    user_text: Optional[str] = None,
+) -> str:
+    """Dispatch to LLM or heuristic based on _use_llm flag."""
+    if _use_llm and action is not None and observation is not None:
+        return distill_reason_llm(thought_before, action, observation, user_text)
+    return distill_reason_heuristic(thought_before, observation_text)
+
+
+def guard_features_heuristic(
     user_text: Optional[str],
     thought_before: Optional[str],
     observation: Dict[str, Any],
     effects: Dict[str, Any],
 ) -> Dict[str, Any]:
+    """Fallback heuristic-based guard feature extraction."""
     obs_text = normalize_ws(observation.get("rawText"))
     prompt = normalize_ws(user_text)
     thought = normalize_ws(thought_before)
@@ -323,8 +446,74 @@ def guard_features_for_step(
     }
 
 
+# Cache for LLM guard extraction
+_guard_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def guard_features_llm(
+    user_text: Optional[str],
+    thought_before: Optional[str],
+    action: Dict[str, Any],
+    observation: Dict[str, Any],
+    effects: Dict[str, Any],
+) -> Dict[str, Any]:
+    """LLM-based guard / test-characteristic extraction via closeai/deepseek-chat."""
+    from prompts import guard_extraction_prompt
+    from llm_client import chat_completion_json
+
+    cache_key = stable_hash({
+        "thought": thought_before or "",
+        "action_name": action.get("name", ""),
+        "obs": (observation.get("rawText") or "")[:200],
+    })
+
+    if cache_key in _guard_cache:
+        return _guard_cache[cache_key]
+
+    messages = guard_extraction_prompt(thought_before, action, observation, user_text, effects)
+    try:
+        result = chat_completion_json(messages)
+        # Build the guard dict: test_features for similarity + rich characteristics
+        test_features = result.get("test_features", {})
+        guard = dict(test_features)
+        guard["_prompt_characteristics"] = result.get("prompt_characteristics", [])
+        guard["_environment_characteristics"] = result.get("environment_characteristics", [])
+        guard["_combined_explanation"] = result.get("combined_explanation", "")
+
+        explanation = result.get("combined_explanation", "")
+        prompt_chars = result.get("prompt_characteristics", [])
+        env_chars = result.get("environment_characteristics", [])
+        print(f"  [guard] prompt={prompt_chars} env={env_chars}")
+        if explanation:
+            print(f"          {explanation[:120]}")
+
+        _guard_cache[cache_key] = guard
+        return guard
+    except Exception as e:
+        print(f"  [guard] LLM call failed, falling back to heuristic: {e}")
+        guard = guard_features_heuristic(user_text, thought_before, observation, effects)
+        _guard_cache[cache_key] = guard
+        return guard
+
+
+def guard_features_for_step(
+    user_text: Optional[str],
+    thought_before: Optional[str],
+    observation: Dict[str, Any],
+    effects: Dict[str, Any],
+    action: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Dispatch to LLM or heuristic based on _use_llm flag."""
+    if _use_llm and action is not None:
+        return guard_features_llm(user_text, thought_before, action, observation, effects)
+    return guard_features_heuristic(user_text, thought_before, observation, effects)
+
+
 def guard_similarity(g1: Dict[str, Any], g2: Dict[str, Any]) -> float:
-    keys = sorted(set(g1.keys()) | set(g2.keys()))
+    # Compare only non-internal keys (skip _-prefixed rich metadata)
+    keys1 = {k for k in g1 if not k.startswith("_")}
+    keys2 = {k for k in g2 if not k.startswith("_")}
+    keys = sorted(keys1 | keys2)
     if not keys:
         return 1.0
     matches = sum(1 for k in keys if g1.get(k) == g2.get(k))
@@ -572,6 +761,50 @@ def extract_tool_steps(graph: EventGraph) -> List[ToolStep]:
 # Build TraceTree from canonical extracted steps
 # ============================================================
 
+# Cache for LLM transition similarity
+_similarity_cache: Dict[str, bool] = {}
+
+
+def transitions_are_similar_llm(
+    reason_a: str,
+    guard_a: Dict[str, Any],
+    thought_a: Optional[str],
+    reason_b: str,
+    guard_b: Dict[str, Any],
+    thought_b: Optional[str],
+) -> bool:
+    """LLM-based judgment of whether two transitions are the same logical transition."""
+    from prompts import transition_similarity_prompt
+    from llm_client import chat_completion_json
+
+    cache_key = stable_hash({
+        "reason_a": reason_a,
+        "reason_b": reason_b,
+        "guard_a_feats": {k: v for k, v in sorted(guard_a.items()) if not k.startswith("_")},
+        "guard_b_feats": {k: v for k, v in sorted(guard_b.items()) if not k.startswith("_")},
+    })
+
+    if cache_key in _similarity_cache:
+        return _similarity_cache[cache_key]
+
+    messages = transition_similarity_prompt(
+        reason_a, reason_b, guard_a, guard_b, thought_a, thought_b
+    )
+    try:
+        result = chat_completion_json(messages)
+        similar = result.get("similar", False)
+        confidence = result.get("confidence", 0.0)
+        explanation = result.get("explanation", "")
+        print(f"  [merge] similar={similar} conf={confidence:.2f}: {explanation[:100]}")
+        _similarity_cache[cache_key] = similar
+        return similar
+    except Exception as e:
+        print(f"  [merge] LLM similarity failed, falling back to guard_similarity: {e}")
+        fallback = guard_similarity(guard_a, guard_b) >= 0.8
+        _similarity_cache[cache_key] = fallback
+        return fallback
+
+
 def find_or_create_transition(
     tree: TraceTree,
     source_state: str,
@@ -579,6 +812,7 @@ def find_or_create_transition(
     action_schema: Dict[str, Any],
     reason_label: str,
     guard: Dict[str, Any],
+    thought_before: Optional[str] = None,
     epsilon: float = 0.8,
 ) -> str:
     candidates = [
@@ -589,8 +823,17 @@ def find_or_create_transition(
     ]
 
     for t in candidates:
-        if guard_similarity(t.representative_guard, guard) >= epsilon:
-            return t.id
+        if _use_llm:
+            # Get representative thought from first instance
+            rep_thought = t.instances[0].thought_before if t.instances else None
+            if transitions_are_similar_llm(
+                t.representative_reason, t.representative_guard, rep_thought,
+                reason_label, guard, thought_before,
+            ):
+                return t.id
+        else:
+            if guard_similarity(t.representative_guard, guard) >= epsilon:
+                return t.id
 
     tid = "trans_" + stable_hash({
         "src": source_state,
@@ -610,7 +853,15 @@ def find_or_create_transition(
     return tid
 
 
-def build_trace_tree_from_enriched_jsonl(path: str | Path) -> TraceTree:
+def build_trace_tree_from_enriched_jsonl(
+    path: str | Path,
+    tree: Optional[TraceTree] = None,
+) -> TraceTree:
+    """Build or merge a trace tree from an enriched JSONL file.
+
+    If tree is None, creates a fresh tree. If tree is provided, merges the
+    new execution(s) into the existing tree (cross-run merging).
+    """
     graph = EventGraph.from_jsonl(path)
     steps = extract_tool_steps(graph)
 
@@ -624,7 +875,8 @@ def build_trace_tree_from_enriched_jsonl(path: str | Path) -> TraceTree:
     for exec_id in steps_by_exec:
         steps_by_exec[exec_id].sort(key=lambda s: event_index.get(s.tool_result_id, 10**9))
 
-    tree = TraceTree()
+    if tree is None:
+        tree = TraceTree()
 
     for exec_id, exec_steps in steps_by_exec.items():
         first = exec_steps[0]
@@ -657,12 +909,19 @@ def build_trace_tree_from_enriched_jsonl(path: str | Path) -> TraceTree:
             tree.states.setdefault(next_sid, State(id=next_sid, prefix=next_prefix))
             tree.states[next_sid].executions.append(exec_id)
 
-            reason = distill_reason(step.thought_before, step.observation["rawText"])
+            reason = distill_reason(
+                step.thought_before,
+                step.observation["rawText"],
+                action=step.action,
+                observation=step.observation,
+                user_text=step.user_text or execution.prompt,
+            )
             guard = guard_features_for_step(
                 user_text=step.user_text or execution.prompt,
                 thought_before=step.thought_before,
                 observation=step.observation,
                 effects=step.effects,
+                action=step.action,
             )
 
             action_schema = abstract_action(step.action, {}, [1], {}, [1])
@@ -674,6 +933,7 @@ def build_trace_tree_from_enriched_jsonl(path: str | Path) -> TraceTree:
                 action_schema=action_schema,
                 reason_label=reason,
                 guard=guard,
+                thought_before=step.thought_before,
             )
 
             tree.transitions[tid].instances.append(
@@ -720,13 +980,28 @@ def build_trace_tree_from_enriched_jsonl(path: str | Path) -> TraceTree:
 
 if __name__ == "__main__":
     import argparse
+    import sys
+
+    # Ensure sibling modules (llm_client, prompts) are importable
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
     parser = argparse.ArgumentParser()
     parser.add_argument("enriched_jsonl", help="Path to raw.enriched.jsonl")
     parser.add_argument("--out", help="Output trace tree JSON path")
+    parser.add_argument("--no-llm", action="store_true", help="Skip LLM calls, use heuristic fallback")
+    parser.add_argument("--merge-into", help="Path to existing trace_tree.json to merge into")
     args = parser.parse_args()
 
-    tree = build_trace_tree_from_enriched_jsonl(args.enriched_jsonl)
+    if args.no_llm:
+        _use_llm = False
+
+    existing_tree = None
+    if args.merge_into:
+        print(f"Loading existing tree: {args.merge_into}")
+        existing_tree = TraceTree.load(args.merge_into)
+        print(f"  states={len(existing_tree.states)} transitions={len(existing_tree.transitions)} executions={len(existing_tree.executions)}")
+
+    tree = build_trace_tree_from_enriched_jsonl(args.enriched_jsonl, tree=existing_tree)
 
     out = args.out or str(Path(args.enriched_jsonl).with_suffix(".trace_tree.json"))
     tree.save(out)
