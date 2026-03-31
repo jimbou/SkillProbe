@@ -5,6 +5,7 @@ settings.json
 *.key
 *.pem
 .env
+.claude*
 .env.*
 
 # Pi local runtime data
