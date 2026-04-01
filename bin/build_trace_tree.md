@@ -412,42 +412,7 @@ Planned:
 1. **Guard similarity is shallow**
 
    * equality ratio on test feature keys
-   * no semantic similarity (embedding or LLM-as-judge) yet
-
-2. **No cross-run merging yet**
-
-   * tree is built per execution set
-   * incremental update not implemented
-
-3. **No branch hypothesis generation yet**
-
----
-
-### 2. Add incremental update
-
-```python
-load tree
-insert new execution
-merge transitions
-```
-
----
-
-### 3. Add branch hypothesis generation
-
-* invert guards
-* mutate assumptions
-* reuse guards from other transitions
-
----
-
-### 4. Add concolic test generator
-
-Solve:
-
-[
-\phi_2(x,E) = 1 \land \phi_1(x,E) = 0
-]
+   * LLM-as-judge available but no embedding-based similarity yet
 
 ---
 
@@ -463,6 +428,7 @@ It is the **foundation layer** for:
 
 * structural agent evaluation
 * behavioral equivalence
-* concolic workflow exploration
+* concolic workflow exploration (see `concolic_explore.py`)
+* test case management (see `test_store.py`)
 
 ---

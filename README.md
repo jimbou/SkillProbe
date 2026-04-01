@@ -7,6 +7,8 @@ This repository provides a pipeline that transforms raw session logs from the `p
 
 ---
 
+**New to the codebase?** Start with [ARCHITECTURE.md](ARCHITECTURE.md) for a full pipeline overview, module map, and guide to common tasks.
+
 ## Overview
 
 The pipeline converts a raw execution:
@@ -217,6 +219,9 @@ bin/                    # core scripts
   llm_client.py         # OpenAI-compatible LLM client (closeai)
   prompts.py            # prompt templates for LLM analysis
   run-test-case.sh      # run a test case in Docker
+  test_store.py         # test case registry (prompt + NL env + setup script)
+  concolic_explore.py   # concolic exploration engine
+  verify_execution.py   # execution verification (contracts + checks + judgment)
 extensions/             # pi extensions (environment tracing)
 skills/                 # optional agent skills
 .venv/                  # Python virtual environment
@@ -262,12 +267,122 @@ Step = (thought_before, action, observation, effects, thought_after)
 
 ---
 
+## Concolic Exploration
+
+The framework includes a concolic exploration engine that systematically generates new test cases to expand the trace tree.
+
+### Test case store
+
+A test case is a triple: **(prompt, NL environment description, setup script)**. The setup script is LLM-generated from the NL environment description.
+
+```bash
+# Initialize and seed
+python bin/test_store.py init --store-dir ./test_cases
+python bin/test_store.py add-seed \
+  --store-dir ./test_cases \
+  --prompt "inspect this repo" \
+  --env-description "Python repo with main.py, git init, no README" \
+  --trace-tree ./trace_tree.json \
+  --execution-id exec_abc123
+
+# Import from a pi-trace-run output
+python bin/test_store.py import-run \
+  --store-dir ./test_cases \
+  --run-dir ~/.pi/agent/.pi-traces/runs/2026-... \
+  --env-description "Python repo with main.py" \
+  --trace-tree ./trace_tree.json
+
+# Query
+python bin/test_store.py list --store-dir ./test_cases
+python bin/test_store.py find-by-state --store-dir ./test_cases --state-id state_xxx
+```
+
+### Exploration loop
+
+The exploration engine selects under-explored states, hypothesizes new transitions (via guard negation, mutation, cross-pollination, or synthesis), generates mutated test cases, executes them in Docker, and merges results into the tree.
+
+```bash
+python bin/concolic_explore.py ./trace_tree.json \
+  --store-dir ./test_cases \
+  --skill ~/.pi/agent/skills/my-skill \
+  --max-iterations 20 \
+  --strategy auto \
+  --state-selection weighted
+```
+
+**State scoring** combines: fan-out (fewer outgoing edges = less explored), visit count, depth (shallower = cheaper to reach), error proximity, freshness (newly discovered states), and guard diversity.
+
+**Hypothesis strategies** (tried in priority order under `--strategy auto`):
+
+| Strategy | Description |
+|----------|-------------|
+| negate | Flip an existing transition's guard |
+| mutate | Change one characteristic while preserving the rest |
+| cross\_pollinate | Borrow a guard from a different state's transition |
+| synthesize | LLM generates entirely new hypotheses |
+
+**Test generation** is three-step: (1) mutate the donor test's prompt + NL env description to match the hypothesis, (2) validate against skill preconditions, (3) generate a setup script from the new NL env description.
+
+### Skill preconditions
+
+Each skill has preconditions that define what makes a test case fundamentally valid. Preconditions are derived once per skill (from `SKILL.md`) and stored as `preconditions.md` in the skill directory.
+
+```
+skills/my-helper/
+  SKILL.md              # skill documentation
+  preconditions.md      # auto-derived on first exploration run
+```
+
+Preconditions prevent the exploration engine from generating invalid tests — e.g., tests that remove critical tools, uninstall required runtimes, or ask the skill to do something completely outside its scope. They are:
+
+- **Injected into the test mutation prompt** so the LLM avoids generating invalid tests
+- **Used for post-generation validation** so invalid tests are rejected before Docker execution
+
+Preconditions are intentionally permissive: edge cases, unusual repo structures, and difficult scenarios are valid. Only fundamentally broken environments (no filesystem, no shell, etc.) are rejected.
+
+### Execution verification
+
+Each execution is verified to determine whether the skill succeeded. Verification uses three layers:
+
+1. **Skill contracts** (`contracts.md`) — derived once per skill, define artifact types, invariants, and generic checks
+2. **Success criteria** — derived per test case before execution, define expected artifacts and executable checks
+3. **Post-execution checks** — run in the same Docker container after the skill finishes, followed by LLM judgment
+
+```bash
+# Derive contracts for a skill
+python bin/verify_execution.py derive-contracts --skill ./skills/my-helper
+
+# Verify a specific execution
+python bin/verify_execution.py verify \
+  --skill ./skills/my-helper \
+  --prompt "inspect this repo" \
+  --env-description "Python repo with main.py" \
+  --run-dir ./test_cases/tc_seed_0/output/2026-...
+```
+
+Verdicts: `pass`, `fail`, `partial`, `inconclusive`. Results are saved as `verification.json` alongside each test case.
+
+See `bin/verify_execution.md` for full documentation.
+
+**Ablation baselines:**
+
+```bash
+# Random guard selection + random state selection
+python bin/concolic_explore.py ./trace_tree.json \
+  --store-dir ./test_cases --skill ./skills/my-skill \
+  --strategy random --state-selection random
+```
+
+See `bin/concolic_explore.md` and `bin/test_store.md` for full documentation.
+
+---
+
 ## Use Cases
 
 * analyzing agent reasoning behavior
 * comparing execution traces across runs
 * identifying failure patterns
-* building concolic-style test generation for agents
+* concolic test generation for agents
 * evaluating tool usage strategies
 
 ---
@@ -283,11 +398,10 @@ Step = (thought_before, action, observation, effects, thought_after)
 
 ## Future Work
 
-- branch hypothesis generation (guard inversion, mutation)
-- automated test generation (concolic exploration)
-- LLM-based env-characteristics → setup script generation
 - visualization of trace trees
 - evaluation checks inside Docker (compilation, linting, contract adherence)
+- embedding-based guard similarity (beyond LLM-as-judge)
+- multi-model exploration (run same tests across different LLMs)
 
 
 ---
